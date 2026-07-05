@@ -1,6 +1,108 @@
 local crossref = ""
 local fig = 1
 
+-- File extensions that map directly to Kroki diagram types.
+-- Images referencing these files (e.g. ![](diagram.excalidraw)) are rendered
+-- to inline SVG at build time, matching the old markdown-slides behaviour.
+local DIAGRAM_FILE_EXTS = {
+    excalidraw = "excalidraw",
+    pikchr     = "pikchr",
+    mermaid    = "mermaid",
+    plantuml   = "plantuml",
+    graphviz   = "graphviz",
+    dot        = "graphviz",
+    svgbob     = "svgbob",
+}
+
+local function get_kroki_url()
+    local url = "https://kroki.io"
+    local meta = quarto.metadata.get("kroki.serviceUrl")
+    if meta then
+        local s = pandoc.utils.stringify(meta):match("^%s*(.-)%s*$")
+        if s ~= "" then url = s:gsub("/$", "") end
+    end
+    return url
+end
+
+local function kroki_svg(diagram_kind, content)
+    return pandoc.pipe("curl", {
+        get_kroki_url() .. "/" .. diagram_kind .. "/svg",
+        "--data-raw", content,
+    }, "")
+end
+
+-- Replace remote font URLs in SVG <style> blocks with base64 data URIs so that
+-- the presentation does not require cross-origin font fetches (CORS-blocked).
+-- Bundled fonts (in fonts/ next to this script) are preferred over network downloads.
+local _script_dir = pandoc.path.directory(PANDOC_SCRIPT_FILE)
+local _bundled_fonts = {
+    -- excalidraw.com restricts FG_Virgil downloads; use bundled copy
+    ["https://excalidraw.com/FG_Virgil.woff2"] = pandoc.path.join({_script_dir, "fonts", "FG_Virgil.woff2"}),
+    ["https://excalidraw.com/Cascadia.woff2"]  = pandoc.path.join({_script_dir, "fonts", "Cascadia.woff2"}),
+}
+local _font_cache = {}
+local function inline_fonts(svg)
+    return svg:gsub('url%("(https?://[^"]+%.woff[^"]*)"%)', function(url)
+        if _font_cache[url] == nil then
+            local bytes
+            local local_path = _bundled_fonts[url]
+            if local_path then
+                local f = io.open(local_path, "rb")
+                if f then bytes = f:read("*a"); f:close() end
+            end
+            if not bytes or #bytes == 0 then
+                bytes = pandoc.pipe("curl", {"-s", "-f", url}, "")
+            end
+            -- Only embed if the data looks like a font (wOFF/wOF2/TTF/OTF magic bytes)
+            if bytes and #bytes > 4 then
+                local sig = bytes:sub(1, 4)
+                if sig == "wOFF" or sig == "wOF2" or sig == "OTTO" or sig:byte(1) == 0 then
+                    local b64 = pandoc.pipe("base64", {"-w", "0"}, bytes):gsub("%s+", "")
+                    _font_cache[url] = 'url("data:font/woff2;base64,' .. b64 .. '")'
+                else
+                    _font_cache[url] = false  -- not a font; keep original URL
+                end
+            else
+                _font_cache[url] = false
+            end
+        end
+        return _font_cache[url] or 'url("' .. url .. '")'
+    end)
+end
+
+function Image(el)
+    local ext = el.src:match("%.([^%.]+)$")
+    if not ext then return nil end
+    local diagram_kind = DIAGRAM_FILE_EXTS[ext:lower()]
+    if not diagram_kind then return nil end
+
+    local f = io.open(el.src, "r")
+    if not f then
+        quarto.log.warning("quarto-kroki: cannot open " .. el.src)
+        return nil
+    end
+    local content = f:read("*a")
+    f:close()
+
+    local svg_data = inline_fonts(kroki_svg(diagram_kind, content))
+    if not svg_data or svg_data == "" then
+        quarto.log.warning("quarto-kroki: Kroki returned empty SVG for " .. el.src)
+        return nil
+    end
+
+    -- Wrap in a div, applying width from image attributes if present.
+    -- height=0% is a sentinel meaning "let SVG determine its height" — ignored.
+    local w = el.attributes["width"]
+    local style = w and (' style="width:' .. w .. ';max-width:100%"') or ""
+    local html = '<div class="kroki-svg"' .. style .. '>' .. svg_data .. '</div>'
+
+    if FORMAT:match "latex" or FORMAT:match "beamer" then
+        return InsertSvgLatex(svg_data)
+    else
+        return pandoc.RawInline("html", html)
+    end
+end
+
 function CodeBlock(el)
     -- Capture the name of the cross reference (identifier) if exist
     crossref = el.identifier or ""
@@ -32,23 +134,7 @@ function CodeBlock(el)
     local text = el.text
     local diagram_kind = string.sub(language, 7)
 
-    -- Read service URL from document metadata (kroki.serviceUrl), default to kroki.io
-    local krokiServiceUrl = "https://kroki.io"
-    local metaUrl = quarto.metadata.get("kroki.serviceUrl")
-    if metaUrl then
-        local url = pandoc.utils.stringify(metaUrl):match("^%s*(.-)%s*$")
-        if url ~= "" then
-            krokiServiceUrl = url:gsub("/$", "")
-        end
-    end
-
-    local args = {
-        krokiServiceUrl .. "/" .. diagram_kind .. "/svg",
-        "--data-raw",
-        text
-    }
-
-    local svg_data = pandoc.pipe("curl", args, "")
+    local svg_data = inline_fonts(kroki_svg(diagram_kind, text))
 
     -- print("---FORMAT---: ", FORMAT)
     if FORMAT:match 'latex' or FORMAT:match 'beamer' then
