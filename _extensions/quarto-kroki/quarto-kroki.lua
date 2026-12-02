@@ -24,11 +24,17 @@ local function get_kroki_url()
     return url
 end
 
+-- The body is sent as text/plain: curl's default (x-www-form-urlencoded) is
+-- rejected with HTTP 400 by recent Kroki servers once the body exceeds 1024
+-- bytes. -L follows redirects (e.g. http -> https) instead of returning an
+-- empty body. The source is piped via stdin to avoid argv size limits.
 local function kroki_svg(diagram_kind, content)
     return pandoc.pipe("curl", {
+        "-sS", "-L",
+        "-H", "Content-Type: text/plain",
+        "--data-binary", "@-",
         get_kroki_url() .. "/" .. diagram_kind .. "/svg",
-        "--data-raw", content,
-    }, "")
+    }, content)
 end
 
 -- Replace remote font URLs in SVG <style> blocks with base64 data URIs so that
@@ -87,6 +93,11 @@ function Image(el)
     local svg_data = inline_fonts(kroki_svg(diagram_kind, content))
     if not svg_data or svg_data == "" then
         quarto.log.warning("quarto-kroki: Kroki returned empty SVG for " .. el.src)
+        return nil
+    end
+    if not svg_data:find("<svg", 1, true) then
+        quarto.log.warning("quarto-kroki: Kroki returned an error for " .. el.src
+            .. ": " .. svg_data:sub(1, 200))
         return nil
     end
 
