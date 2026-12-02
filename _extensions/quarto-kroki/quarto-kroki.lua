@@ -150,9 +150,39 @@ function CodeBlock(el)
     -- print("---FORMAT---: ", FORMAT)
     if FORMAT:match 'latex' or FORMAT:match 'beamer' then
         return InsertSvgLatex(svg_data)
-    else
-        return pandoc.Para({ pandoc.RawInline("html", svg_data) })
     end
+    local sized = size_svg(svg_data, el.attributes["width"], el.attributes["height"])
+    if sized then
+        return pandoc.RawBlock("html", sized)
+    end
+    return pandoc.Para({ pandoc.RawInline("html", svg_data) })
+end
+
+-- Honour width/height attributes on a kroki code block, e.g.
+--   ```{.kroki-pikchr width=100% height=2.6em}
+-- The SVG fills a box of that size, keeping its aspect ratio (viewBox).
+-- height=0% is a sentinel meaning "let SVG determine its height".
+-- Returns nil when no size is requested.
+function size_svg(svg, w, h)
+    if w == "" then w = nil end
+    if h == "" or h == "0" or h == "0%" then h = nil end
+    if not w and not h then return nil end
+
+    local svg_css = h and "width:100%;height:100%" or "width:100%;height:auto"
+    svg = svg:gsub("<svg(%s[^>]*)>", function(attrs)
+        -- pikchr quotes attributes with ', most other engines with "
+        local q = attrs:match("%sstyle=([\"'])")
+        if q then
+            attrs = attrs:gsub("%sstyle=" .. q, function(s) return s .. svg_css .. ";" end, 1)
+        else
+            attrs = attrs .. ' style="' .. svg_css .. '"'
+        end
+        return "<svg" .. attrs .. ">"
+    end, 1)
+
+    local div_css = (w and ("width:" .. w .. ";max-width:100%;") or "")
+        .. (h and ("height:" .. h .. ";") or "")
+    return '<div class="kroki-svg" style="' .. div_css .. '">' .. svg .. '</div>'
 end
 
 function InsertSvgLatex(svg_data)
